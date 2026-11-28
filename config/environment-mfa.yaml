@@ -1,0 +1,5 @@
+# MFA env (별도 conda env, conda-forge montreal-forced-aligner)
+# 생성: conda create -n process2-mfa -c conda-forge montreal-forced-aligner
+3.4.2
+
+다운로드된 모델: acoustic=english_us_arpa, dictionary=english_us_arpa

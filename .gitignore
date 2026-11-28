@@ -1,0 +1,54 @@
+data/raw/
+data/interim/
+data/processed/
+
+# 특징 추출 결과물, 캐시, 모델, 리포트
+outputs/features/
+outputs/features/.cache/
+outputs/models/
+outputs/reports/
+
+# 파이썬 캐시
+__pycache__/
+*.pyc
+.cache/
+
+# 가상환경 (있다면)
+venv/
+.venv/
+
+# HuggingFace 로컬 LLM 캐시 (self_repair.py/circumlocution.py가 4bit 로드)
+# pipeline.yaml에 "로그인 필요: huggingface-cli login"이라 적혀 있는데,
+# 토큰이 ~/.cache/huggingface/token에 있지 HF_HOME을 프로젝트 안에 두면 위험
+.cache/huggingface/
+*.gguf
+*.safetensors
+
+# conda/pip
+*.egg-info/
+*.egg
+build/
+dist/
+
+# Jupyter (있다면)
+.ipynb_checkpoints/
+
+# OS/에디터 잡동사니
+.DS_Store
+.vscode/
+.idea/
+*.swp
+
+# 로그
+*.log
+logs/
+
+# MFA가 로컬에 내려받는 음향모델/사전 (conda-forge로 받는 거라 용량 큼, repo에 안 어울림)
+*.zip
+mfa_models/
+
+# Claude Code 작업 설정 (hooks/permissions, 올릴 필요 없음)
+.claude/
+
+# 이 파이프라인과 무관한 실험 스크래치
+experiments/
