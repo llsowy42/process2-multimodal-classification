@@ -1,7 +1,4 @@
-"""Cookie Theft 그림 과제의 표준 Information Unit(IU) 목록.
-
-circumlocution.py(우회적 표현 판별 기준)가 import해서 쓴다.
-"""
+"""Cookie Theft 그림 과제의 정보 단위(IU) 목록."""
 
 # 표준 Cookie Theft Information Units (문헌 기반 대표 목록, ~24개)
 INFORMATION_UNITS = {

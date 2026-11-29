@@ -1,15 +1,10 @@
-"""Stage 2a — 음성 브랜치: HuBERT/WavLM(frozen)으로 task별 mean-pool 임베딩 추출
+"""매니페스트 기반 음성 임베딩 추출.
 
-입력: data/raw/{subject_id}__{task}.wav
-출력: outputs/features/audio_features.parquet [subject_id, task, dim_0..dim_N]
-
-사용법:
-    python src/features/audio_embed.py --model-name facebook/hubert-large-ll60k
-    python src/features/audio_embed.py --model-name microsoft/wavlm-large
+- 입력: 참가자 ID, 과제, audio_path
+- 출력: outputs/features/audio_features.parquet
 """
 
 import argparse
-import re
 from pathlib import Path
 
 import librosa
@@ -19,22 +14,7 @@ import soundfile as sf
 import torch
 from transformers import AutoFeatureExtractor, AutoModel
 
-FILENAME_RE = re.compile(r"^(?P<subject_id>.+)__(?P<task>[^_]+)\.wav$")
 TARGET_SR = 16000
-VALID_TASKS = {"SFT", "PFT", "CTD"}
-
-
-def parse_filename(path: Path):
-    m = FILENAME_RE.match(path.name)
-    if not m:
-        raise ValueError(f"파일명 패턴({{subject_id}}__{{task}}.wav) 불일치: {path.name}")
-    subject_id, task = m.group("subject_id"), m.group("task")
-    if task not in VALID_TASKS:
-        raise ValueError(
-            f"{path.name}: task 값 '{task}'이 예상 범주({sorted(VALID_TASKS)}) 밖입니다. "
-            "파일명 오타이거나 새로운 task가 섞여있을 수 있습니다."
-        )
-    return subject_id, task
 
 
 def load_audio(path: Path) -> np.ndarray:
@@ -57,7 +37,8 @@ def extract_embedding(wav: np.ndarray, feature_extractor, model, device) -> np.n
 
 def main():
     parser = argparse.ArgumentParser()
-    parser.add_argument("--audio-dir", default="data/raw/")
+    parser.add_argument("--manifest", default="data/processed/manifest.parquet")
+    parser.add_argument("--audio-dir", help="매니페스트 경로 필터링 기준 디렉터리")
     parser.add_argument(
         "--model-name",
         default="facebook/hubert-large-ll60k",
@@ -66,21 +47,23 @@ def main():
     parser.add_argument("--device", default="cuda" if torch.cuda.is_available() else "cpu")
     args = parser.parse_args()
 
-    audio_dir = Path(args.audio_dir)
-    wav_files = sorted(audio_dir.rglob("*.wav"))
-    if not wav_files:
-        raise FileNotFoundError(f"{audio_dir}에 .wav 파일이 없습니다")
+    manifest = pd.read_parquet(args.manifest, columns=["subject_id", "task", "audio_path"])
+    if args.audio_dir is not None:
+        input_dir = Path(args.audio_dir).resolve()
+        manifest = manifest[manifest["audio_path"].map(lambda path: Path(path).resolve().is_relative_to(input_dir))]
+    if manifest.empty:
+        raise FileNotFoundError("매니페스트에 처리할 음성 파일이 없습니다.")
 
     device = torch.device(args.device)
     feature_extractor = AutoFeatureExtractor.from_pretrained(args.model_name)
     model = AutoModel.from_pretrained(args.model_name).to(device).eval()
-    cpu_model = None  # OOM 나는 파일만 CPU로 재시도할 때 필요시 생성
+    cpu_model = None  # 메모리 부족 시 CPU 재시도용 모델
 
     rows = []
     seen_keys = set()
     failed = []
-    for wav_path in wav_files:
-        subject_id, task = parse_filename(wav_path)
+    for subject_id, task, file_path in manifest.itertuples(index=False, name=None):
+        wav_path = Path(file_path)
 
         key = (subject_id, task)
         if key in seen_keys:
@@ -89,7 +72,7 @@ def main():
             )
         seen_keys.add(key)
 
-        # 1. 오디오 로드 따로 처리
+        # 오디오 로드
         try:
             wav = load_audio(wav_path)
 
@@ -103,7 +86,7 @@ def main():
             )
             continue
 
-        # 2. 모델 inference 따로 처리
+        # 임베딩 추론
         try:
             emb = extract_embedding(
                 wav,
@@ -190,7 +173,7 @@ def main():
     df.to_parquet(out_path, index=False)
 
     print(f"저장 완료: {out_path} ({df.shape[0]} rows, {df.shape[1]} cols)")
-    print(f"입력 wav 파일 수: {len(wav_files)}, 성공: {len(rows)}, 실패/스킵: {len(failed)}")
+    print(f"입력 wav 파일 수: {len(manifest)}, 성공: {len(rows)}, 실패/스킵: {len(failed)}")
     if failed:
         print("[warn] 실패한 (subject_id, task) 목록:")
         for subject_id, task, reason in failed:

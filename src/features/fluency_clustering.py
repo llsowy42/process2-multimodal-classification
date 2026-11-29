@@ -1,21 +1,6 @@
-"""Stage 2e — SFT clustering/switching(Troyer 방법) + PFT 음소 클러스터링 + intrusion/perseveration 추출.
+"""SFT 의미 군집과 PFT 음소 군집 특징 추출.
 
-- 배경: fluency_diff.py(speech rate/pause 등 타이밍 지표)는 audio 임베딩에 암묵적으로
-  포함될 가능성이 높은 저수준 정보 — 상위 인지 구조 지표 보강 목적으로 추가
-- SFT(동물 이름대기): 의미 카테고리(farm/pets/wild/birds/sea/insects/reptiles/rodents) 내
-  연속 발화 정도(clustering, 의미기억 반영) + 카테고리 전환 횟수(switching, 실행기능 반영)
-- PFT(음소 유창성): 첫 2글자 공유 여부 기준 음소 유사 클러스터링 근사
-- 공통 지표: intrusion(카테고리/음소 조건 불일치 단어), perseveration(동일 단어 반복)
-- n_correct_words: 카테고리/글자 조건 충족 고유 단어 수(중복/침입어 제외).
-  Oh et al. 2019(Dement Neurocogn Disord) 보고: switching(AUC 0.823) 다음 단일 지표(AUC 0.742)
-
-입력: data/processed/manifest.parquet (ingest.py 산출물, transcript 컬럼 포함)
-출력: outputs/features/fluency_clustering_features.parquet
-  [subject_id, sft_cluster_size, sft_n_switches, sft_n_intrusions, sft_n_perseverations,
-              sft_n_correct_words, sft_n_novel_subcategories,
-              pft_cluster_size, pft_n_switches, pft_n_intrusions, pft_n_perseverations,
-              pft_n_correct_words,
-              d_cluster_size, d_n_switches]
+- 군집 크기·전환·침입·반복 지표 산출
 """
 
 import argparse
@@ -47,7 +32,7 @@ if _DUPLICATE_WORDS:
         "WORD_TO_CATEGORY가 마지막 카테고리로 조용히 덮어써서 분류가 뒤틀리니 먼저 정리할 것."
     )
 
-# 복수형까지 매칭시키기 위한 역방향 사전 (정규/불규칙 복수형 -> 단수 표제어)
+# 동물 복수형의 단수 표제어 매핑
 _IRREGULAR_PLURALS = {
     "wolves": "wolf", "calves": "calf", "leaves": "leaf",  # -f/-fe -> -ves
     "geese": "goose", "mice": "mouse", "feet": "foot",
@@ -55,11 +40,9 @@ _IRREGULAR_PLURALS = {
 
 
 def match_animal_word(token: str):
-    """토큰-동물 단어(단수/복수) 매칭 시 (표제어, 카테고리) 반환, 미매칭 시 None.
+    """동물 단어의 단수·복수 표기 매칭.
 
-    목적: 규칙 복수형("dogs"/"cats") 미등록으로 인한 intrusion 오분류 방지.
-    처리 범위: 규칙 변화(-s, -es) + 대표 불규칙 변화 — 형태소 분석기 수준의
-    전체 커버리지는 아니며, 처리 범위 밖 예외 존재 가능.
+    - 매칭 시 표제어·범주 반환, 미매칭 시 None 반환
     """
     if token in WORD_TO_CATEGORY:
         return token, WORD_TO_CATEGORY[token]
@@ -87,9 +70,10 @@ def tokenize(text: str):
 
 
 def _cluster_stats(key_seq):
-    """동일 key(카테고리/음소그룹) 연속 구간(run) 단위 평균 크기·전환 횟수 계산.
+    """연속 의미 범주 또는 음소 그룹의 평균 군집 크기·전환 횟수 계산.
 
-    key_seq 비어있을 때 반환값: 0.0이 아닌 NaN — "군집 없음"과 "군집 개념 미정의" 구분."""
+    - 빈 입력의 군집 크기 NaN 처리
+    """
     if not key_seq:
         return float("nan"), float("nan")
     run_sizes = []
@@ -130,15 +114,13 @@ def analyze_sft(tokens):
         "n_intrusions": n_intrusions,
         "n_perseverations": n_perseverations,
         "n_correct_words": len(seen),
-        # 접촉한 하위범주 개수 (cluster_size=평균 뭉침 크기와는 별개 지표)
-        # 참고: NC vs MCI 비교에서 cluster_size 비유의, novel subcategory 수 유의 보고(PMC4076742)
+        # 출현한 고유 하위범주 수 집계
         "n_novel_subcategories": len(set(key_seq)),
     }
 
 
 def _pft_lemma(token: str) -> str:
-    """PFT는 사전이 없는 open-vocabulary라 규칙 기반 간이 단수화만 적용.
-    "gas"/"class"처럼 -s로 끝나는 단수 단어를 잘못 자를 수 있는 휴리스틱."""
+    """PFT 단어의 규칙 기반 단수형 변환."""
     if token.endswith("ies") and len(token) > 4:
         return token[:-3] + "y"
     if token.endswith("es") and len(token) > 3:
@@ -222,8 +204,7 @@ def main():
             n_pft_only += 1
         rows.append(row)
 
-    # 미계산 값(정답 단어 0개 시 cluster_size, 단일 과제만 존재 시 d_*): 0이 아닌 NaN 유지
-    # — "값 0"과 "미정의" 혼동 방지
+    # 미계산 군집 크기 및 과제 간 차이의 NaN 유지
     df = pd.DataFrame(rows)
     out_path = Path(args.output)
     out_path.parent.mkdir(parents=True, exist_ok=True)

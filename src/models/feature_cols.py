@@ -1,8 +1,4 @@
-"""train_val_test_eval_exp.py / train_val_test_eval.py / tune_classifier.py 공용 — feature로 쓰지 않는 컬럼.
-
-subject_id/label/mmse는 식별자·타겟·임상 점수. 나머지는 QA 진단 컬럼,
-인구통계(gender/age) shortcut 방지용으로 제외.
-"""
+"""분류 모델 입력에서 제외할 컬럼 목록."""
 
 NON_FEATURE_COLS = {
     "subject_id", "label", "mmse",

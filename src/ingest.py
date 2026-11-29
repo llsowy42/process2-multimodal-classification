@@ -1,9 +1,6 @@
-"""Stage 1 — PROCESS-2 raw 데이터 + metadata.csv 통합, manifest 생성·검증.
+"""PROCESS-2 입력 검증 및 매니페스트 생성.
 
-- 입력: data/raw/{subject}/{subject}__{SFT,PFT,CTD}.wav/.txt, data/raw/metadata.csv
-- 출력: data/processed/manifest.parquet (subject×task 단위)
-- 검증 항목: 필수 컬럼 존재, diagnosis/split 값 범위, train:test 비율, subject당 task
-  3종 존재, subject-task 중복, metadata-manifest 간 label/split 일치
+- 참가자 메타데이터와 과제별 녹음·전사 파일 대조
 """
 
 import argparse
@@ -32,9 +29,7 @@ REQUIRED_METADATA_COLUMNS = {
 
 
 def load_metadata(metadata_path: Path) -> pd.DataFrame:
-    """
-    PROCESS-2 metadata.csv 로드 및 기본 검증
-    """
+    """PROCESS-2 메타데이터 로드 및 필수 항목 검증."""
 
     if not metadata_path.exists():
         raise FileNotFoundError(
@@ -166,14 +161,9 @@ def load_metadata(metadata_path: Path) -> pd.DataFrame:
 
 
 def read_transcript(path: Path) -> str:
-    """
-    수동 transcript 로드
+    """UTF-8 전사문 로드 및 양끝 공백 제거."""
 
-    환자 transcript 내용을 화면에 출력하지 않음
-    """
-
-    # utf-8-sig: BOM 없는 파일은 utf-8과 동일하게 읽히고, BOM 있는 파일은 BOM을 제거하고
-    # 읽음 — 둘 다 한 인코딩으로 처리 가능해서 try/except로 나눌 필요가 없음
+    # UTF-8 전사문 로드 및 BOM 제거
     text = path.read_text(encoding="utf-8-sig")
 
     return text.strip()
@@ -183,9 +173,7 @@ def build_manifest(
     raw_dir: Path,
     metadata: pd.DataFrame,
 ) -> pd.DataFrame:
-    """
-    참가자 × task 단위 manifest 생성
-    """
+    """참가자·과제별 입력 경로와 메타데이터를 포함한 매니페스트 생성."""
 
     if not raw_dir.exists():
         raise FileNotFoundError(
@@ -302,9 +290,7 @@ def validate_manifest(
     manifest: pd.DataFrame,
     metadata: pd.DataFrame,
 ) -> None:
-    """
-    데이터 누락 / 중복 / split leakage 기본 검사
-    """
+    """매니페스트의 누락·중복·분할 일관성 검증."""
 
     # --------------------------------------------------
     # 1. subject-task 중복 검사
@@ -330,7 +316,7 @@ def validate_manifest(
         )
 
     # --------------------------------------------------
-    # 2. 참가자당 SFT/PFT/CTD 3개인지 확인
+    # 2. 참가자별 SFT·PFT·CTD 과제 구성 검사
     # --------------------------------------------------
 
     counts = (
@@ -370,7 +356,7 @@ def validate_manifest(
         )
 
     # --------------------------------------------------
-    # 4. 동일 subject가 train/test 양쪽에 있는지 검사
+    # 4. train·test 간 참가자 중복 검사
     # --------------------------------------------------
 
     subject_split_counts = (
@@ -389,7 +375,7 @@ def validate_manifest(
         )
 
     # --------------------------------------------------
-    # 5. metadata에는 있는데 파일 폴더가 없는 참가자 검사
+    # 5. 메타데이터 등록 참가자의 입력 폴더 누락 검사
     # --------------------------------------------------
 
     manifest_subjects = set(

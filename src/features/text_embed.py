@@ -1,15 +1,10 @@
-"""Stage 2b — 텍스트 브랜치: RoBERTa/ModernBERT(frozen)로 task별 mean-pool 임베딩 추출
+"""매니페스트 기반 텍스트 임베딩 추출.
 
-입력: data/raw/transcripts/{subject_id}_{task}.txt (수동 검증 전사문)
-출력: outputs/features/text_features.parquet [subject_id, task, dim_0..dim_N]
-
-사용법:
-    python src/features/text_embed.py --model-name roberta-base
-    python src/features/text_embed.py --model-name answerdotai/ModernBERT-base
+- 입력: 참가자 ID, 과제, transcript_path
+- 출력: outputs/features/text_features.parquet
 """
 
 import argparse
-import re
 from pathlib import Path
 
 import numpy as np
@@ -17,27 +12,12 @@ import pandas as pd
 import torch
 from transformers import AutoModel, AutoTokenizer
 
-FILENAME_RE = re.compile(r"^(?P<subject_id>.+)__(?P<task>[^_]+)\.txt$")
-VALID_TASKS = {"SFT", "PFT", "CTD"}
 MAX_LENGTH = 512
-
-
-def parse_filename(path: Path):
-    m = FILENAME_RE.match(path.name)
-    if not m:
-        raise ValueError(f"파일명 패턴({{subject_id}}__{{task}}.txt) 불일치: {path.name}")
-    subject_id, task = m.group("subject_id"), m.group("task")
-    if task not in VALID_TASKS:
-        raise ValueError(
-            f"{path.name}: task 값 '{task}'이 예상 범주({sorted(VALID_TASKS)}) 밖입니다. "
-            "파일명 오타이거나 새로운 task가 섞여있을 수 있습니다."
-        )
-    return subject_id, task
 
 
 @torch.no_grad()
 def extract_embedding(text: str, tokenizer, model, device):
-    # 잘림 여부 사전 확인 (truncation=True의 묵묵한 뒷부분 절삭 방지)
+    # 최대 토큰 길이 초과 여부 확인
     full_len = len(tokenizer(text, truncation=False)["input_ids"])
     truncated = full_len > MAX_LENGTH
 
@@ -53,7 +33,8 @@ def extract_embedding(text: str, tokenizer, model, device):
 
 def main():
     parser = argparse.ArgumentParser()
-    parser.add_argument("--transcript-dir", default="data/raw/")
+    parser.add_argument("--manifest", default="data/processed/manifest.parquet")
+    parser.add_argument("--transcript-dir", help="매니페스트 경로 필터링 기준 디렉터리")
     parser.add_argument(
         "--model-name",
         default="roberta-base",
@@ -63,10 +44,12 @@ def main():
     parser.add_argument("--device", default="cuda" if torch.cuda.is_available() else "cpu")
     args = parser.parse_args()
 
-    transcript_dir = Path(args.transcript_dir)
-    txt_files = sorted(transcript_dir.rglob("*.txt"))  # subject별 하위 폴더까지 재귀 탐색
-    if not txt_files:
-        raise FileNotFoundError(f"{transcript_dir}에 .txt 파일이 없습니다")
+    manifest = pd.read_parquet(args.manifest, columns=["subject_id", "task", "transcript_path"])
+    if args.transcript_dir is not None:
+        input_dir = Path(args.transcript_dir).resolve()
+        manifest = manifest[manifest["transcript_path"].map(lambda path: Path(path).resolve().is_relative_to(input_dir))]
+    if manifest.empty:
+        raise RuntimeError("텍스트 임베딩 성공 0건: 매니페스트에 처리할 전사문이 없습니다.")
 
     device = torch.device(args.device)
     tokenizer = AutoTokenizer.from_pretrained(args.model_name)
@@ -76,8 +59,8 @@ def main():
     seen_keys = set()
     failed = []
     truncated_count = 0
-    for txt_path in txt_files:
-        subject_id, task = parse_filename(txt_path)
+    for subject_id, task, file_path in manifest.itertuples(index=False, name=None):
+        txt_path = Path(file_path)
 
         key = (subject_id, task)
         if key in seen_keys:
@@ -113,13 +96,16 @@ def main():
         rows.append(row)
         print(f"[text] {subject_id}/{task} -> dim={emb.shape[0]}")
 
+    if not rows:
+        raise RuntimeError(f"텍스트 임베딩 성공 0건: 전사문 {len(manifest)}건 처리 실패.")
+
     df = pd.DataFrame(rows)
     out_path = Path(args.output)
     out_path.parent.mkdir(parents=True, exist_ok=True)
     df.to_parquet(out_path, index=False)
 
     print(f"저장 완료: {out_path} ({df.shape[0]} rows, {df.shape[1]} cols)")
-    print(f"입력 txt 파일 수: {len(txt_files)}, 성공: {len(rows)}, 실패/스킵: {len(failed)}, 잘림: {truncated_count}")
+    print(f"입력 txt 파일 수: {len(manifest)}, 성공: {len(rows)}, 실패/스킵: {len(failed)}, 잘림: {truncated_count}")
     if failed:
         print("[warn] 실패한 (subject_id, task) 목록:")
         for subject_id, task, reason in failed:

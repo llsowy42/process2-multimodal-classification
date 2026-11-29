@@ -1,10 +1,6 @@
-"""Stage 2c — MFA TextGrid 기반 SFT↔PFT 유창성 차이(discrepancy) 특징 계산.
+"""MFA TextGrid 기반 SFT·PFT 발화 속도 및 휴지 특징 계산.
 
-TextGrid에서 과제별 speech_rate/pause 지표를 뽑고 SFT-PFT 차분(d_/dz_/r_)을 계산한다.
-dz_(코호트 z표준화)는 분할 전 계산이라 누수가 있어 탐색용으로만 쓰고, 최종 feature는
-reduce_features.py가 train 통계로 재계산한 값을 쓴다.
-
-출력: outputs/features/fluency_diff_features_v2.parquet
+- 과제 간 원시 차이·표준화 차이·비율 계산
 """
 
 import argparse
@@ -16,10 +12,9 @@ import pandas as pd
 import textgrid
 
 TASK_DURATION_SEC = 60.0  # SFT/PFT 모두 1분 고정 과제
-DEFAULT_MIN_PAUSE = "0.05"  # 스윕용 기본값. Goldman-Eisler의 250ms는 자유발화 기준이라
-# SFT/PFT 같은 시간제한 인출 과제에는 그대로 적용하지 않고 더 짧은 값을 씀
+DEFAULT_MIN_PAUSE = "0.05"  # 기본 최소 휴지 길이(초)
 
-# 차분을 만들 지표들
+# 과제 간 차이 계산 대상 지표
 METRICS = [
     "speech_rate",
     "pause_count",
@@ -30,8 +25,7 @@ METRICS = [
 
 
 def find_word_tier(tg: "textgrid.TextGrid"):
-    """TextGrid 내 word tier 탐색.
-    이름 불일치 시 첫 번째 IntervalTier를 fallback으로 사용."""
+    """TextGrid의 단어 계층 탐색."""
     for tier in tg.tiers:
         if "word" in tier.name.lower():
             return tier
@@ -42,8 +36,7 @@ def find_word_tier(tg: "textgrid.TextGrid"):
 
 
 def read_intervals(textgrid_path: Path):
-    """TextGrid 로드, (단어 구간, 무음 구간, tier 시작/끝) 반환.
-    무음 구간: threshold 미적용 원본."""
+    """TextGrid의 단어 구간·무음 구간·계층 시작 및 종료 시각 반환."""
     tg = textgrid.TextGrid.fromFile(str(textgrid_path))
     tier = find_word_tier(tg)
     intervals = list(tier.intervals)
@@ -56,8 +49,7 @@ def read_intervals(textgrid_path: Path):
 
 
 class _Span:
-    """절삭 구간 보관용 경량 컨테이너.
-    textgrid 라이브러리 객체 직접 변형 방지 목적."""
+    """절삭한 구간의 시작·종료 시각 및 표식 보관."""
     __slots__ = ("minTime", "maxTime", "mark")
 
     def __init__(self, min_time, max_time, mark):
@@ -65,14 +57,9 @@ class _Span:
 
 
 def truncate_intervals(words, silences, tier_start, tier_end, task_duration):
-    """과제 시작 후 task_duration초 구간만 유지.
+    """과제 시간 기준 단어·무음 구간 제한.
 
-    - 처리 대상: task_duration 초과 녹음(실측상 약 3%가 65초 초과)
-    - 60초 이후 시작 단어: 제외
-    - 60초에 걸친 무음: 60초 지점에서 절삭
-    - 조기 종료(60초 미만) 녹음: 영향 없음
-
-    반환값: (words, silences, 유효 tier_end, 절삭 길이)
+    - 과제 종료 시각을 넘는 무음 구간의 길이 절삭
     """
     cutoff = tier_start + task_duration
     if tier_end <= cutoff:
@@ -94,13 +81,12 @@ def truncate_intervals(words, silences, tier_start, tier_end, task_duration):
 def compute_task_metrics(words, silences, tier_start, tier_end,
                          min_pause_sec, duration_mode, task_duration,
                          truncated_by=0.0):
-    """과제별(TextGrid 1개) timing 지표 계산."""
+    """TextGrid 한 건의 발화 속도·휴지·조음 시간 지표 계산."""
     observed_duration = tier_end - tier_start
 
     if duration_mode == "fixed":
         denom = task_duration
-        # TextGrid 종료가 과제 길이보다 짧은 경우: 나머지 구간을 침묵으로 간주
-        # (오디오 trim 시 실제 침묵이 아닐 수 있어 진단 컬럼으로 별도 기록)
+        # 고정 과제 시간과 TextGrid 종료 시각 간 미관측 시간 기록
         trailing_silence = max(task_duration - observed_duration, 0.0)
     else:  # observed — v1 동작
         denom = observed_duration
@@ -111,7 +97,7 @@ def compute_task_metrics(words, silences, tier_start, tier_end,
     pauses = [iv for iv in silences
               if (iv.maxTime - iv.minTime) >= min_pause_sec]
     pause_count = len(pauses)
-    # 평균 계산 대상: 과제 내 실제 휴지만 (trailing_silence 포함 시 평균값 왜곡)
+    # 평균 휴지 길이의 과제 내 휴지 구간 사용
     pause_dur_sum = sum(float(iv.maxTime - iv.minTime) for iv in pauses)
     # 미발화 전체 시간 = 휴지 + 과제 종료 전 중단 구간
     total_silence = pause_dur_sum + trailing_silence
@@ -129,21 +115,21 @@ def compute_task_metrics(words, silences, tier_start, tier_end,
         "n_words": n_words,
         "speech_rate": n_words / denom,
         "pause_count": pause_count,
-        # pause_count=0일 때 평균 미정의 — v1의 0.0 표기는 "휴지가 매우 짧음"으로 오독 가능, NaN 사용
+        # 휴지 0건의 평균 휴지 길이 NaN 처리
         "mean_pause_dur": (pause_dur_sum / pause_count) if pause_count > 0 else np.nan,
         # 과제 시간 중 미발화 비율 (중단 구간 포함)
         "pause_ratio": total_silence / denom,
         "articulation_rate": n_words / phonation_time,
-        # --- 진단용 ---
+        # 정렬 및 시간 진단 지표
         "observed_duration": observed_duration,
         "trailing_silence": trailing_silence,
         "first_response_latency": first_response_latency,
-        "truncated_by": truncated_by,  # 60초 초과 절삭 길이, 0이면 절삭 없음
+        "truncated_by": truncated_by,  # 과제 시간 초과 구간의 절삭 길이
     }
 
 
 def safe_ratio(a, b):
-    """분모 0 또는 NaN 시 결과 NaN."""
+    """안전한 비율 계산 및 분모 0·결측 시 NaN 반환."""
     a = np.asarray(a, dtype=float)
     b = np.asarray(b, dtype=float)
     with np.errstate(divide="ignore", invalid="ignore"):
@@ -152,24 +138,22 @@ def safe_ratio(a, b):
 
 
 def _zscore_by_threshold(df: pd.DataFrame, col: str) -> pd.Series:
-    """min_pause_sec 그룹별 z표준화.
+    """최소 휴지 길이별 z점수 계산.
 
-    transform 사용 이유: groupby().apply() 사용 시 pandas 3.x에서
-    그룹 키 컬럼(min_pause_sec)이 결과에서 누락됨."""
+    - 상수 그룹의 유효값에 대한 z점수 0 적용
+    """
     grp = df.groupby("min_pause_sec")[col]
     mean = grp.transform("mean")
     sd = grp.transform("std", ddof=0)
 
     z = (df[col] - mean) / sd
-    # 상수 컬럼(sd=0) 시 0/0 -> NaN 발생, 편차 0으로 대체
-    # (원값이 NaN인 경우는 NaN 유지)
+    # 상수 그룹의 유효값 0 표준화 및 원본 결측 유지
     degenerate = ~(sd > 1e-12)
     return z.mask(degenerate & df[col].notna(), 0.0)
 
 
 def add_diff_columns(df: pd.DataFrame) -> pd.DataFrame:
-    """dz_ / r_ 2종 차분 컬럼 추가.
-    dz_: min_pause_sec 그룹 내 코호트 z표준화 후 차분."""
+    """SFT·PFT 간 원시 차이·표준화 차이·비율 컬럼 추가."""
     for metric in METRICS:
         sft, pft = f"sft_{metric}", f"pft_{metric}"
         df[f"r_{metric}"] = safe_ratio(df[sft], df[pft])
@@ -183,7 +167,7 @@ def add_diff_columns(df: pd.DataFrame) -> pd.DataFrame:
 
 
 def print_diagnostics(df: pd.DataFrame, pause_dump: pd.DataFrame, task_duration):
-    """진단 출력 2종: 녹음 길이 분포, SFT/PFT 무음 길이 분포."""
+    """녹음 길이 및 SFT·PFT 무음 길이 분포 출력."""
     print("\n" + "=" * 62)
     print("진단 1) TextGrid 실제 길이가 과제 길이(%.1fs)와 맞는가?" % task_duration)
     print("=" * 62)
@@ -245,7 +229,7 @@ def main():
     rows = []
     pause_rows = []
     n_skipped = 0
-    n_truncated = 0  # 과제 길이를 넘겨 잘라낸 (subject, task) 수
+    n_truncated = 0  # 절삭 대상 참가자·과제 쌍의 수
 
     for subject_dir in subject_dirs:
         subject_id = subject_dir.name
@@ -282,7 +266,7 @@ def main():
             n_skipped += 1
             continue
 
-        # 무음 길이 덤프 (threshold 판단용, 잘라내기 반영 후)
+        # 절삭 후 무음 구간 길이 기록
         for task, (_, silences, _, _, _) in parsed.items():
             for iv in silences:
                 pause_rows.append({

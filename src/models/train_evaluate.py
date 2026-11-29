@@ -1,25 +1,12 @@
-"""Stage 4a-보조3 — Train/Test 평가 (validation 분할 없음).
-
-- 방식: 공식 predefined train/test split 사용, train 전체(320명, 치매 표본 유지)로
-  class_weight='balanced'(LightGBM 자동계산, 공식 PROCESS-2 baseline의 LR과 동일 공식)
-  고정 학습 후 test 1회 평가
-- validation 미분할 근거: 하이퍼파라미터 튜닝 없음(class_weight 고정)이라 validation
-  선택 대상 부재, HC:MCI:Dementia=4:3:1 불균형 상황에서 치매 표본 추가 분할 시
-  표본 수 손실. test는 학습/선택에 미관여 — leakage 없음
-
-입력: data/processed/train_reduced.parquet, data/processed/test_reduced.parquet
-출력: outputs/reports/train_val_test_report.json
-"""
+"""공식 train 학습 및 공식 test 탐색 평가."""
 
 import argparse
 import json
 from pathlib import Path
 
 import lightgbm as lgb
-import numpy as np
 import pandas as pd
 from sklearn.metrics import accuracy_score, confusion_matrix, f1_score, recall_score
-from sklearn.model_selection import StratifiedKFold
 
 from feature_cols import NON_FEATURE_COLS
 
@@ -52,9 +39,6 @@ def main():
     parser.add_argument("--min-child-samples", type=int, default=5)
     parser.add_argument("--num-leaves", type=int, default=15)
     parser.add_argument("--min-split-gain", type=float, default=0.0)
-    parser.add_argument("--cv-folds", type=int, default=5,
-                         help="test 평가와 같은 고정 설정으로 train 내부 K-fold CV도 같이 계산 "
-                              "(하이퍼파라미터 탐색 아님 — test 80명 단일 평가의 분산을 가늠하는 용도)")
     parser.add_argument("--exclude-audio-embedding", action="store_true")
     parser.add_argument("--exclude-hnr", action="store_true")
     parser.add_argument("--exclude-columns", default="")
@@ -76,6 +60,13 @@ def main():
 
     train_df = pd.read_parquet(args.train)
     test_df = pd.read_parquet(args.test)
+
+    # 공식 test 분할의 필수 클래스 확인
+    test_labels = set(test_df["label"])
+    missing_labels = [label for label in LABEL_ORDER if label not in test_labels]
+    if missing_labels:
+        raise SystemExit(f"test 분할에 누락된 클래스: {', '.join(missing_labels)}")
+
     y_train = train_df["label"].map(label_to_idx).values
     y_test = test_df["label"].map(label_to_idx).values
     print(f"train: {len(train_df)}명, test: {len(test_df)}명 (validation 분할 없음)")
@@ -93,21 +84,6 @@ def main():
 
     lgb_params = build_lgb_params(args.seed, args.min_child_samples, args.num_leaves, args.min_split_gain, "balanced")
 
-    # test와 같은 고정 설정으로 train 내부 K-fold CV — 하이퍼파라미터 탐색(tune_classifier.py의
-    # 역할)이 아니라, test 80명 단일 평가 하나로만 성능을 말하는 게 얼마나 불안정한지 보는 용도.
-    # train만 쓰므로 test는 여기 전혀 관여하지 않음.
-    skf = StratifiedKFold(n_splits=args.cv_folds, shuffle=True, random_state=args.seed)
-    cv_scores = []
-    for tr_idx, val_idx in skf.split(X_train, y_train):
-        fold_model = lgb.LGBMClassifier(**lgb_params)
-        fold_model.fit(X_train[tr_idx], y_train[tr_idx])
-        fold_pred = fold_model.predict(X_train[val_idx])
-        cv_scores.append(f1_score(y_train[val_idx], fold_pred, average="macro"))
-    cv_macro_f1_mean = float(np.mean(cv_scores))
-    cv_macro_f1_std = float(np.std(cv_scores))
-    print(f"\ntrain 내부 {args.cv_folds}-fold CV macro-F1 = {cv_macro_f1_mean:.4f} (+-{cv_macro_f1_std:.4f})")
-    print(f"  fold별 점수: {[round(s, 4) for s in cv_scores]}")
-
     model = lgb.LGBMClassifier(**lgb_params)
     model.fit(X_train, y_train)
 
@@ -121,15 +97,12 @@ def main():
     model.booster_.save_model(args.model_out)
 
     report = {
+        "evaluation_type": "exploratory",
         "exclude_audio_embedding": args.exclude_audio_embedding,
         "exclude_hnr": args.exclude_hnr,
         "exclude_columns": list(exclude_exact),
         "train_n": len(train_df),
         "test_n": len(test_df),
-        "cv_folds": args.cv_folds,
-        "cv_macro_f1_mean": cv_macro_f1_mean,
-        "cv_macro_f1_std": cv_macro_f1_std,
-        "cv_fold_scores": [round(s, 4) for s in cv_scores],
         "test_macro_f1": float(test_macro_f1),
         "test_uar": float(test_uar),
         "test_accuracy": float(test_accuracy),
@@ -140,9 +113,8 @@ def main():
     Path(args.report_out).parent.mkdir(parents=True, exist_ok=True)
     Path(args.report_out).write_text(json.dumps(report, indent=2, ensure_ascii=False), encoding="utf-8")
 
-    print("\n=== 최종 Test 평가 (1회) ===")
-    print(f"train CV macro-F1={cv_macro_f1_mean:.4f}(+-{cv_macro_f1_std:.4f}) vs "
-          f"test macro-F1={test_macro_f1:.4f}, UAR={test_uar:.4f}, accuracy={test_accuracy:.4f}")
+    print("\n=== 공식 test 탐색 평가 ===")
+    print(f"test macro-F1={test_macro_f1:.4f}, UAR={test_uar:.4f}, accuracy={test_accuracy:.4f}")
     print(f"confusion matrix ({LABEL_ORDER}):\n{cm}")
     print(f"\n모델 저장: {args.model_out}")
     print(f"리포트 저장: {args.report_out}")

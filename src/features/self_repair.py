@@ -1,21 +1,6 @@
-"""Stage 2f — CTD 전사문 자기수정(self-repair/self-correction) 탐지.
+"""CTD 전사문의 로컬 LLM 기반 자기수정 특징 추출.
 
-- 대상 현상: 화자가 발화 중 스스로 멈추고 고치는 경우(단어 대치, 재시작, 명시적 정정 표현)
-  — 치매 담화분석 문헌(Cummings 2019, Pragmatics & Society; conversational repair 연구) 반복 보고 특징
-  - 관련 보고: AD 환자군의 자기수정 "시도" 빈도는 정상군보다 높은 경향, 다만 수정의
-    적절성까지는 본 스크립트의 판별 범위 밖 (시도 빈도만 집계)
-- 판별 방식: 규칙 기반 파서로는 포착 어려운 화용론적 현상 — 로컬 LLM(llm_local.py,
-  기본 Llama-3.1-8B-Instruct) 사용. 민감 임상 데이터 특성상 외부 API 미사용
-- 한계: LLM 판별은 근사치, 사람 채점과 완전 일치 보장 없음 — 실사용 전 소규모 표본
-  직접 채점 후 LLM 간 일치도(agreement) 검증 필요
-- 프라이버시: LLM 응답은 타입 라벨(word_substitution/restart/explicit_correction)만
-  포함, 전사문 원문 비인용 — 캐시 파일(outputs/features/.cache/self_repair/)에도
-  발화 원문 미저장
-
-입력: data/processed/manifest.parquet (ingest.py 산출물, transcript 컬럼 포함)
-출력: outputs/features/self_repair_features.parquet
-  [subject_id, self_repair_count, self_repair_rate]
-  self_repair_rate = self_repair_count / 총 단어 수
+- 자기수정 횟수 및 단어 수 대비 비율 산출
 """
 
 import argparse
@@ -61,11 +46,10 @@ VALID_REPAIR_TYPES = {"word_substitution", "restart", "explicit_correction"}
 
 
 def extract_repair_count(result: dict):
-    """self_repairs 목록만 신뢰하고 count 필드는 보지 않음 — count는 모델이 문자열/bool/
-    목록과 불일치하는 값으로 채워도 그대로 쓰일 위험이 있어 애초에 안 봄(bool은
-    Python에서 int의 서브타입이라 isinstance(True, int)가 True로 나오는 함정도 있음).
-    self_repairs가 list가 아니거나 원소에 허용 라벨 밖의 값이 있으면 무효 -> None
-    (호출부가 파싱 실패와 동일하게 NaN 처리)."""
+    """허용 라벨 검증 및 자기수정 목록의 길이 반환.
+
+    - 스키마 불일치 시 None 반환
+    """
     repairs = result.get("self_repairs")
     if not isinstance(repairs, list):
         return None
@@ -107,39 +91,25 @@ def main():
             cache_dir=cache_dir,
             subject_id=row["subject_id"],
             task=args.task,
-            prompt_version="v2",  # v1: reparandum/repair 원문을 캐시에 저장하던 구버전, 미사용
+            prompt_version="v2",
             overwrite_cache=args.overwrite_cache,
-            # 관찰된 실패 패턴: "restart"/"word_substitution" 두 라벨을 교대로 무한
-            # 반복하다 max_new_tokens에서 절삭됨(그리디 디코딩 루프). 해당 반복 단위는
-            # 토크나이저 기준 9토큰 — no_repeat_ngram_size=9로 그 루프만 차단.
-            # (단일 라벨 3회 연속 반복은 12토큰 주기라 영향 없음, circumlocution.py에는
-            # 미적용 — 그쪽은 항목별 공통 키가 반복되는 구조라 n-gram 차단이 부적합)
+            # 9토큰 단위 반복 생성 억제
             no_repeat_ngram_size=9,
-            cache_allowed_keys={"self_repairs", "count"},
+            cache_allowed_keys={"self_repairs"},
+            validate=lambda response: extract_repair_count(response) is not None,
         )
         if result is None:
-            # LLM 응답 파싱 실패 — "자기수정 0회"와 구분하기 위해 0이 아닌 NaN으로 기록
+            # 무효 응답의 결측 처리
             rows.append({
                 "subject_id": row["subject_id"],
                 "self_repair_count": float("nan"),
                 "self_repair_rate": float("nan"),
             })
             failed.append(row["subject_id"])
-            print(f"[self_repair] {row['subject_id']} 처리 실패 (LLM 응답 파싱 실패 -> NaN)")
+            print(f"[self_repair] {row['subject_id']} 처리 실패 (LLM 응답 실패 -> NaN)")
             continue
 
         count = extract_repair_count(result)
-        if count is None:
-            # self_repairs 자체가 list가 아니거나 허용 라벨 밖의 값을 포함 — JSON 문법은
-            # 맞지만 스키마가 틀린 경우라 파싱 실패와 동일하게 NaN(0회와 구분)
-            rows.append({
-                "subject_id": row["subject_id"],
-                "self_repair_count": float("nan"),
-                "self_repair_rate": float("nan"),
-            })
-            failed.append(row["subject_id"])
-            print(f"[self_repair] {row['subject_id']} 처리 실패 (self_repairs 스키마 불일치 -> NaN)")
-            continue
         rows.append({
             "subject_id": row["subject_id"],
             "self_repair_count": count,
@@ -153,7 +123,7 @@ def main():
     df.to_parquet(out_path, index=False)
     print(f"저장 완료: {out_path} ({df.shape[0]} rows, {df.shape[1]} cols)")
     if failed:
-        print(f"[warn] LLM 파싱 실패로 NaN 처리된 subject {len(failed)}명: {failed}")
+        print(f"[warn] LLM 응답 실패로 NaN 처리된 subject {len(failed)}명: {failed}")
 
 
 if __name__ == "__main__":

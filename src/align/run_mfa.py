@@ -1,12 +1,6 @@
-"""Stage 2c(전처리) — MFA 정렬 실행.
+"""Montreal Forced Aligner 기반 음성·전사문 정렬.
 
-- 입력 구조: data/raw/audio, data/raw/transcripts (subject 폴더 하위 {subject}__{task}.wav/.txt)
-- 처리: MFA corpus 포맷(동일 폴더 .wav + .lab 짝)으로 재구성 후 정렬 실행, TextGrid 생성
-- 실행 환경: MFA는 process2-ml과 별도 conda env(process2-mfa)에 설치 — `conda run`으로 호출
-
-사용법:
-    python src/align/run_mfa.py
-    python src/align/run_mfa.py --audio-dir data/raw/audio --transcript-dir data/raw/transcripts
+- MFA용 corpus 구성 및 TextGrid 생성 여부 확인
 """
 
 import argparse
@@ -20,7 +14,7 @@ ACOUSTIC_MODEL = "english_us_arpa"
 
 
 def build_corpus(audio_dir: Path, transcript_dir: Path, corpus_dir: Path):
-    """MFA가 요구하는 {subject}/{utterance}.wav + {utterance}.lab 구조로 재구성."""
+    """참가자별 WAV 심볼릭 링크와 LAB 전사 파일 구성."""
     if corpus_dir.exists():
         shutil.rmtree(corpus_dir)
     corpus_dir.mkdir(parents=True)
@@ -63,8 +57,7 @@ def run_align(corpus_dir: Path, output_dir: Path, num_jobs: int, log_path: Path)
     print("실행:", " ".join(cmd))
     result = subprocess.run(cmd, capture_output=True, text=True)
 
-    # stdout/stderr 전체 로그 파일 저장 (실패 원인이 로그 중간에 위치하는 경우 존재,
-    # 끝부분만 출력 시 누락 가능 — 특정 utterance ID grep 검색용 대비)
+    # 표준 출력 및 표준 오류 전체 저장
     log_path.parent.mkdir(parents=True, exist_ok=True)
     log_path.write_text(
         "===== STDOUT =====\n" + result.stdout + "\n===== STDERR =====\n" + result.stderr,
@@ -79,11 +72,7 @@ def run_align(corpus_dir: Path, output_dir: Path, num_jobs: int, log_path: Path)
 
 
 def verify_alignment_coverage(stems_in_corpus, output_dir: Path, log_path: Path):
-    """corpus 투입 utterance 중 TextGrid 미생성 건 탐지·보고.
-
-    배경: MFA는 개별 utterance 정렬 실패 시에도 exit code 0으로 종료하는 경우 존재 —
-    returncode 체크만으로는 미탐지. corpus 입력 목록과 TextGrid 출력 목록 직접 대조로 확인.
-    """
+    """corpus 입력별 TextGrid 생성 여부 확인 및 누락 목록 반환."""
     produced_stems = {p.stem for p in output_dir.rglob("*.TextGrid")}
     missing = sorted(set(stems_in_corpus) - produced_stems)
 
@@ -94,7 +83,7 @@ def verify_alignment_coverage(stems_in_corpus, output_dir: Path, log_path: Path)
     print(f"[warn] TextGrid가 안 만들어진 utterance {len(missing)}개 (corpus {len(stems_in_corpus)}개 중):")
     log_text = log_path.read_text(encoding="utf-8") if log_path.exists() else ""
     for stem in missing:
-        # 로그 전체에서 해당 utterance ID가 언급된 줄만 찾아서 이유 추정에 활용
+        # 누락 파일에 대한 로그 항목 검색
         matching_lines = [line for line in log_text.splitlines() if stem in line]
         reason = matching_lines[-1].strip() if matching_lines else "로그에서 관련 줄을 못 찾음 (전체 로그 직접 확인 필요)"
         print(f"  - {stem}: {reason}")

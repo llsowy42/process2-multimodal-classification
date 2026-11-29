@@ -17,10 +17,12 @@ echo "[3/12] text embedding"
 python src/features/text_embed.py --transcript-dir data/raw
 
 echo "[4/12] MFA alignment (내부적으로 process2-mfa env를 conda run으로 호출)"
-python src/align/run_mfa.py --audio-dir data/raw --transcript-dir data/raw
+mkdir -p data/interim
+textgrid_dir="$(mktemp -d data/interim/textgrids.XXXXXXXX)"
+python src/align/run_mfa.py --audio-dir data/raw --transcript-dir data/raw --output-dir "$textgrid_dir"
 
 echo "[5/12] fluency discrepancy features"
-python src/features/fluency_diff.py
+python src/features/fluency_diff.py --textgrid-dir "$textgrid_dir"
 
 echo "[6/12] fluency clustering (SFT clustering/switching, PFT 음소클러스터링, intrusion/perseveration)"
 python src/features/fluency_clustering.py
@@ -40,9 +42,9 @@ python src/fuse.py
 echo "[11/12] PCA 차원축소 (audio/text 임베딩만, discrepancy/인구통계/음질은 원본 유지)"
 python src/reduce_features.py
 
-echo "[12/12] train/test 분류 평가 (validation 분할 없음, class_weight='balanced' 고정)"
+echo "[12/12] 공식 test 탐색 평가 (validation 분할 없음, class_weight='balanced' 고정)"
 
-python src/models/train_val_test_eval_exp.py \
+python src/models/train_evaluate.py \
   --exclude-hnr \
   --exclude-columns "vq_CTD_f0_mean,vq_CTD_f0_std" \
   --report-out outputs/reports/train_val_test_report.json

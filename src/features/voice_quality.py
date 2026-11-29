@@ -1,21 +1,6 @@
-"""Stage 2e — 음질/운율(jitter/shimmer/F0/HNR) 음향 특징 추출.
+"""Praat 기반 jitter·shimmer·F0·HNR 추출.
 
-- 근거 문헌: MCI 판별 유의 보고된 저수준 음향 물리량(Ding et al. 2024 JMIR Aging;
-  Themistocleous, Eckerström & Kokkinakis 2020 PLOS ONE)
-- 산출 방식: audio_embed.py의 HuBERT/WavLM 신경망 임베딩과 별개로,
-  parselmouth(Praat 바인딩)로 wav에서 직접 계산
-- 지표:
-  - jitter_local: 성대 진동 주기(period) 사이클 간 미세 흔들림
-  - shimmer_local: 성대 진동 진폭(amplitude) 사이클 간 미세 흔들림
-  - f0_mean/f0_std: 음높이(pitch) 평균/변동폭 (억양 단조화 여부)
-  - hnr_mean: harmonics-to-noise ratio, 저값일수록 쉰소리/거친 소리
-- 과제 범위: 기본 CTD만 (근거 문헌이 연속 발화 과제 기준 검증, SFT/PFT는 단어 나열형
-  유창성 과제로 침묵 구간이 많아 동일 해석 근거 없음) — --tasks로 SFT/PFT 탐색적 추가 가능
-
-입력: data/processed/manifest.parquet (subject x task, audio_path 컬럼)
-출력: outputs/features/voice_quality_features.parquet
-  [subject_id, vq_{task}_{jitter_local,shimmer_local,f0_mean,f0_std,hnr_mean}]
-  (해당 task 오디오 부재 또는 분석 실패 시 그 task 값만 NaN, subject 행은 유지)
+- 기본 CTD 과제의 참가자별 음질 특징 집계
 """
 
 import argparse
@@ -28,9 +13,9 @@ from parselmouth.praat import call
 
 METRICS = ["jitter_local", "shimmer_local", "f0_mean", "f0_std", "hnr_mean"]
 
-# 사람 음성으로서 타당한 범위 (이 밖이면 피치 추적/정렬 실패로 의심)
+# 음질 지표의 타당 범위
 F0_PLAUSIBLE_RANGE = (50.0, 500.0)
-JITTER_PLAUSIBLE_MAX = 0.1   # 문헌상 jitter local은 보통 0~수 % 수준
+JITTER_PLAUSIBLE_MAX = 0.1   # Jitter 타당 범위 상한
 SHIMMER_PLAUSIBLE_MAX = 0.3
 HNR_PLAUSIBLE_RANGE = (-20.0, 40.0)
 
@@ -74,8 +59,7 @@ def compute_voice_quality(wav_path: Path, f0min: float = 75.0, f0max: float = 50
 
 
 def check_plausibility(metrics: dict, subject_id: str, task: str) -> list:
-    """산출값의 사람 음성 타당 범위 확인, 범위 밖 항목은 경고 문자열 리스트로 반환
-    (값 자체는 변경하지 않고 로그만 기록)."""
+    """음질 지표의 타당 범위 검사 및 범위 위반 경고 목록 반환."""
     warnings = []
     f0_mean = metrics.get("f0_mean")
     if f0_mean is not None and np.isfinite(f0_mean):
