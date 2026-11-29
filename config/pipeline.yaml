@@ -1,0 +1,21 @@
+paths:
+  audio_dir: data/raw/audio
+  transcript_dir: data/raw/transcripts
+  metadata: data/raw/metadata.csv
+  corpus_dir: data/interim/mfa_corpus
+  textgrid_dir: data/interim/textgrids
+  processed_dir: data/processed
+  features_dir: outputs/features
+  models_dir: outputs/models
+  reports_dir: outputs/reports
+
+models:
+  audio_backbone: facebook/hubert-large-ll60k   # ablation: microsoft/wavlm-large
+  text_backbone: roberta-base                    # ablation: answerdotai/ModernBERT-base
+  llm_extractor: meta-llama/Llama-3.1-8B-Instruct  # self_repair.py/circumlocution.py 전용, 로컬 4bit 로드
+                                                    # (민감 데이터라 외부 API 미사용, 로그인 필요: huggingface-cli login)
+
+training:
+  seed: 42
+  cv_folds: 5
+  test_size: 0.2
